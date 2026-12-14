@@ -1,0 +1,133 @@
+name: SimpleX WordPress Plugin CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - automation/ci-baseline
+    paths:
+      - "PrivateFans-Chat-with-main-workflow.zip"
+      - ".github/workflows/simplex-plugin-ci.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "PrivateFans-Chat-with-main-workflow.zip"
+      - ".github/workflows/simplex-plugin-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simplex-plugin-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  inspect-and-lint:
+    name: Inspect plugin and PHP ${{ matrix.php }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.1", "8.2", "8.3"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Validate and extract SimpleX plugin archive
+        id: archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="PrivateFans-Chat-with-main-workflow.zip"
+          test -s "$archive"
+
+          # Reject absolute paths and parent traversal before extraction.
+          while IFS= read -r entry; do
+            case "$entry" in
+              /*|../*|*/../*|*/..) echo "::error::Unsafe ZIP entry: $entry"; exit 1 ;;
+            esac
+          done < <(unzip -Z1 "$archive")
+
+          root="$RUNNER_TEMP/simplex-plugin"
+          mkdir -p "$root"
+          unzip -q "$archive" -d "$root"
+
+          mapfile -t headers < <(grep -RIl --include='*.php' -E '^[[:space:]]*\*[[:space:]]*Plugin Name:' "$root" || true)
+          if [ "${#headers[@]}" -eq 0 ]; then
+            echo "::error::No WordPress plugin header found in the archive."
+            exit 1
+          fi
+
+          # Select the shallowest plugin entry file as the plugin's main file.
+          main=""
+          best_depth=999
+          for candidate in "${headers[@]}"; do
+            relative="${candidate#"$root"/}"
+            depth="$(awk -F/ '{print NF}' <<< "$relative")"
+            if [ "$depth" -lt "$best_depth" ]; then
+              best_depth="$depth"
+              main="$candidate"
+            fi
+          done
+
+          plugin_dir="$(dirname "$main")"
+          echo "plugin_dir=$plugin_dir" >> "$GITHUB_OUTPUT"
+          echo "Plugin entry file: ${main#"$root"/}"
+          echo "Plugin directory: ${plugin_dir#"$root"/}"
+          echo "PHP files: $(find "$plugin_dir" -type f -name '*.php' | wc -l)"
+          echo "JS files: $(find "$plugin_dir" -type f -name '*.js' | wc -l)"
+
+      - name: PHP syntax check
+        env:
+          PLUGIN_DIR: ${{ steps.archive.outputs.plugin_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' files < <(find "$PLUGIN_DIR" -type f -name '*.php' -print0)
+          test "${#files[@]}" -gt 0
+          for file in "${files[@]}"; do
+            php -l "$file"
+          done
+
+      - name: Validate Composer configuration when present
+        env:
+          PLUGIN_DIR: ${{ steps.archive.outputs.plugin_dir }}
+        shell: bash
+        run: |
+          if [ -f "$PLUGIN_DIR/composer.json" ]; then
+            composer validate --no-check-publish "$PLUGIN_DIR/composer.json"
+          else
+            echo "No composer.json; Composer validation skipped."
+          fi
+
+      - name: Run npm tests when configured
+        env:
+          PLUGIN_DIR: ${{ steps.archive.outputs.plugin_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "$PLUGIN_DIR/package-lock.json" ] && [ -f "$PLUGIN_DIR/package.json" ]; then
+            cd "$PLUGIN_DIR"
+            npm ci
+            if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then
+              npm test -- --runInBand
+            else
+              echo "No npm test script; dependency install completed."
+            fi
+          else
+            echo "No npm lockfile/package.json pair; npm tests skipped."
+          fi
